@@ -142,15 +142,28 @@ logitech_hidraws() {
                   ${kbds[@]+"${kbds[@]}"}
 }
 
+# Write one complete HID++ packet. Prefer a single system call to avoid
+# split writes on Bluetooth HID devices. Retain printf for systems without
+# Python 3.
+hidpp_write_packet() {
+    local fd=$1 hex=$2 esc="" i
+
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os,sys; data=bytes.fromhex(sys.argv[1]); n=os.write(1,data); sys.exit(0 if n == len(data) else 1)' "$hex" >&"$fd"
+        return $?
+    fi
+
+    for (( i=0; i<${#hex}; i+=2 )); do esc+="\\x${hex:i:2}"; done
+    printf '%b' "$esc" >&"$fd"
+}
+
 # hidpp_send <fd> <report_id> <dev_idx> <feature_idx> <function> [params...]
 # Fire-and-forget; used for setCurrentHost, which never replies.
 hidpp_send() {
     local fd=$1 rid=$2 didx=$3 fidx=$4 func=$5; shift 5
     local hex; hex=$(hidpp_build_frame "$rid" "$didx" "$fidx" "$func" "$@") \
         || return 1
-    local esc="" i
-    for (( i=0; i<${#hex}; i+=2 )); do esc+="\\x${hex:i:2}"; done
-    printf '%b' "$esc" >&"$fd"
+    hidpp_write_packet "$fd" "$hex"
 }
 
 # hidpp_call <fd> <report_id> <dev_idx> <feature_idx> <function> [params...]
@@ -161,9 +174,7 @@ hidpp_call() {
     timeout 0.01 dd bs=64 count=16 status=none <&"$fd" >/dev/null 2>&1 || true
     local hex; hex=$(hidpp_build_frame "$rid" "$didx" "$fidx" "$func" "$@") \
         || return 1
-    local esc="" i
-    for (( i=0; i<${#hex}; i+=2 )); do esc+="\\x${hex:i:2}"; done
-    printf '%b' "$esc" >&"$fd" || return 1
+    hidpp_write_packet "$fd" "$hex" || return 1
 
     # Replies share the pipe with unsolicited notifications, so read a few.
     local try reply verdict
