@@ -215,6 +215,41 @@ class CliTests(unittest.TestCase):
         self.assertIn("11ff0a1a01000000000000000000000000000000", out)
         self.assertEqual(self.devices[0][0].writes, [])
 
+    @unittest.skipIf(sys.platform == "win32", "hidapi backend only")
+    def test_hidapi_write_count_reaches_cli(self):
+        _, *entry = fake_entry()
+        for count, code in [(-1, 1), (0, 1), (19, 1), (20, 0)]:
+            with self.subTest(count=count), patch.object(mx, "_hid") as hid:
+                handle = hid.return_value.device.return_value
+                handle.write.return_value = count
+                self.install([(mx.Device(entry[-1]), *entry)])
+                actual, out, err = self.run_main(["2"])
+                self.assertEqual(actual, code)
+                handle.write.assert_called_once_with(bytes.fromhex(
+                    "11ff0a1a01000000000000000000000000000000"))
+                handle.close.assert_called_once()
+                if code:
+                    self.assertNotIn("command sent", out)
+                    self.assertIn(f"{count} of 20", err)
+                else:
+                    self.assertIn("command sent", out)
+
+    @unittest.skipIf(sys.platform == "win32", "hidapi backend only")
+    def test_short_hidapi_write_is_partial_failure_with_second_device(self):
+        _, *entry = fake_entry()
+        with patch.object(mx, "_hid") as hid:
+            handle = hid.return_value.device.return_value
+            handle.write.return_value = 6
+            second = fake_entry(1)
+            self.install([(mx.Device(entry[-1]), 255, mx.SHORT, 10, entry[-1]), second])
+            code, out, err = self.run_main(["--all", "2"])
+            self.assertEqual(code, 3)
+            handle.write.assert_called_once_with(bytes.fromhex("10ff0a1a010000"))
+            self.assertIn("6 of 7", err)
+            self.assertIn("1 of 2", err)
+            self.assertEqual(out.count("command sent"), 1)
+            self.assertEqual(len(second[0].writes), 1)
+
     def test_switch_writes_to_primary_only_by_default(self):
         self.install([fake_entry(0), fake_entry(1)])
         code, out, _ = self.run_main(["2"])

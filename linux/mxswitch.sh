@@ -153,6 +153,19 @@ hidpp_send() {
     printf '%b' "$esc" >&"$fd"
 }
 
+# Rotate in the caller shell, even on timeout. A counter inside $(...) would
+# reset on every request. Scope SW_ID to this exchange and its reply classifier.
+NEXT_SW_ID=()
+hidpp_request() {
+    local dest=$1 fd=$2 slot=$4 result
+    shift
+    local key=$(( fd * 256 + slot ))
+    local SW_ID=${NEXT_SW_ID[key]:-$SW_ID}
+    NEXT_SW_ID[key]=$(( 8 + (SW_ID - 8 + 1) % 8 ))
+    result=$(hidpp_call "$@") || return 1
+    printf -v "$dest" '%s' "$result"
+}
+
 # hidpp_call <fd> <report_id> <dev_idx> <feature_idx> <function> [params...]
 # Echoes the matching reply as a hex string, or nothing.
 hidpp_call() {
@@ -200,16 +213,17 @@ hidraw_identity() {
 # Sets META_NAME and META_KEY from the peripheral, not the receiver collection.
 device_metadata() {
     local fd=$1 rid=$2 didx=$3 fallback=$4 identity=$5 reply idx length offset fragment hex="" part
-    META_NAME=$fallback
+    META_NAME=$fallback; META_FILTER_NAME=$fallback
     META_KEY="$identity:$didx"
     if [ "$didx" -ne 255 ]; then
+        META_FILTER_NAME=""
         META_NAME="${fallback:-receiver} (slot $didx)"
-        if reply=$(hidpp_call "$fd" "$rid" "$didx" 0 0 0 5 0); then
+        if hidpp_request reply "$fd" "$rid" "$didx" 0 0 0 5 0; then
             idx=$(( 0x$(byte "$reply" 4) ))
-            if [ "$idx" -gt 0 ] && reply=$(hidpp_call "$fd" "$rid" "$didx" "$idx" 0); then
+            if [ "$idx" -gt 0 ] && hidpp_request reply "$fd" "$rid" "$didx" "$idx" 0; then
                 length=$(( 0x$(byte "$reply" 4) )); offset=0
                 while [ "$offset" -lt "$length" ]; do
-                    fragment=$(hidpp_call "$fd" "$rid" "$didx" "$idx" 1 "$offset") || break
+                    hidpp_request fragment "$fd" "$rid" "$didx" "$idx" 1 "$offset" || break
                     part=${fragment:8:$(( (length-offset)*2 ))}
                     [ -n "$part" ] || break
                     hex+=$part; offset=$(( ${#hex}/2 ))
@@ -218,13 +232,14 @@ device_metadata() {
                     local esc="" i
                     for (( i=0; i<${#hex}; i+=2 )); do esc+="\\x${hex:i:2}"; done
                     META_NAME=$(printf '%b' "$esc")
+                    META_FILTER_NAME=$META_NAME
                 fi
             fi
         fi
     fi
-    if reply=$(hidpp_call "$fd" "$rid" "$didx" 0 0 0 3 0); then
+    if hidpp_request reply "$fd" "$rid" "$didx" 0 0 0 3 0; then
         idx=$(( 0x$(byte "$reply" 4) ))
-        if [ "$idx" -gt 0 ] && reply=$(hidpp_call "$fd" "$rid" "$didx" "$idx" 0) &&
+        if [ "$idx" -gt 0 ] && hidpp_request reply "$fd" "$rid" "$didx" "$idx" 0 &&
            [ "${#reply}" -ge 18 ] && [ "${reply:10:8}" != 00000000 ]; then
             META_KEY="unit:${reply:10:8}"
         fi
@@ -266,8 +281,8 @@ find_device() {
             matched=0
             for rid in "${REPORT_IDS[@]}"; do
                 [ "${VERBOSE:-0}" -eq 1 ] && printf 'probing %s index=%s report=%s\n' "$name" "$didx" "$rid" >&2
-                reply=$(hidpp_call "$fd" "$rid" "$didx" 0 0 \
-                        "$FEAT_CHANGE_HOST_HI" "$FEAT_CHANGE_HOST_LO" 0) || continue
+                hidpp_request reply "$fd" "$rid" "$didx" 0 0 \
+                        "$FEAT_CHANGE_HOST_HI" "$FEAT_CHANGE_HOST_LO" 0 || continue
                 fidx=$(( 0x$(byte "$reply" 4) ))
                 [ "$fidx" -ne 0 ] || continue
                 matched=1; break
@@ -276,7 +291,7 @@ find_device() {
             device_metadata "$fd" "$rid" "$didx" "$name" "$identity"
             duplicate=0
             for key in ${seen[@]+"${seen[@]}"}; do [ "$key" = "$META_KEY" ] && duplicate=1; done
-            if [ "$duplicate" -eq 0 ] && name_matches "$META_NAME" "$@"; then
+            if [ "$duplicate" -eq 0 ] && name_matches "$META_FILTER_NAME" "$@"; then
                 seen+=("$META_KEY"); retained=1
                 DEV_NODES+=("$node"); DEV_FDS+=("$fd"); DEV_RIDS+=("$rid")
                 DEV_DIDX+=("$didx"); DEV_FIDX+=("$fidx"); DEV_NAMES+=("$META_NAME")
@@ -308,51 +323,54 @@ find_device() {
     fi
 }
 
-# Echoes "<percent> <charging 0|1>". Returns 1 if unsupported.
+# Write results into caller variables so nested requests retain their IDs.
 battery_status() {
+    local dest=$1; shift
     local fd=$1 rid=$2 didx=$3 feat reply fidx function status percent
     for feat in 0x1004 0x1000; do
-        reply=$(hidpp_call "$fd" "$rid" "$didx" 0 0 \
-                "$(( feat >> 8 ))" "$(( feat & 0xff ))" 0) || continue
+        hidpp_request reply "$fd" "$rid" "$didx" 0 0 \
+                "$(( feat >> 8 ))" "$(( feat & 0xff ))" 0 || continue
         fidx=$(( 0x$(byte "$reply" 4) ))
         [ "$fidx" -ne 0 ] || continue
         function=0; [ "$feat" = 0x1004 ] && function=1
-        reply=$(hidpp_call "$fd" "$rid" "$didx" "$fidx" "$function") || continue
+        hidpp_request reply "$fd" "$rid" "$didx" "$fidx" "$function" || continue
         [ "${#reply}" -ge 14 ] || continue
         percent=$(( 0x$(byte "$reply" 4) )); status=$(( 0x$(byte "$reply" 6) ))
         [ "$percent" -gt 0 ] && [ "$percent" -le 100 ] || continue
         local charging=0
         [ "$status" -eq 1 ] || [ "$status" -eq 2 ] && charging=1
-        printf '%d %d' "$percent" "$charging"
+        printf -v "$dest" '%d %d' "$percent" "$charging"
         return 0
     done
     return 1
 }
 
-# Echoes main firmware version. Returns 1 if unsupported.
+# Read main firmware version. Returns 1 if unsupported.
 firmware_version() {
+    local dest=$1 version; shift
     local fd=$1 rid=$2 didx=$3 reply fidx count entity build
-    reply=$(hidpp_call "$fd" "$rid" "$didx" 0 0 0 3 0) || return 1
+    hidpp_request reply "$fd" "$rid" "$didx" 0 0 0 3 0 || return 1
     fidx=$(( 0x$(byte "$reply" 4) ))
     [ "$fidx" -ne 0 ] || return 1
-    reply=$(hidpp_call "$fd" "$rid" "$didx" "$fidx" 0) || return 1
+    hidpp_request reply "$fd" "$rid" "$didx" "$fidx" 0 || return 1
     count=$(( 0x$(byte "$reply" 4) ))
     for (( entity=0; entity<count; entity++ )); do
-        reply=$(hidpp_call "$fd" "$rid" "$didx" "$fidx" 1 "$entity") || continue
+        hidpp_request reply "$fd" "$rid" "$didx" "$fidx" 1 "$entity" || continue
         [ "${#reply}" -ge 24 ] && [ "$(( 0x$(byte "$reply" 4) & 15 ))" -eq 0 ] || continue
-        printf '%02X.%02X' "$(( 0x$(byte "$reply" 8) ))" "$(( 0x$(byte "$reply" 9) ))"
+        printf -v version '%02X.%02X' "$(( 0x$(byte "$reply" 8) ))" "$(( 0x$(byte "$reply" 9) ))"
         build=$(( 0x${reply:20:4} ))
-        [ "$build" -ne 0 ] && printf '.B%04X' "$build"
+        if [ "$build" -ne 0 ]; then printf -v version '%s.B%04X' "$version" "$build"; fi
+        printf -v "$dest" '%s' "$version"
         return 0
     done
     return 1
 }
 
 host_info() {
-    # Echoes "hosts current0" from getHostInfo.
+    local dest=$1; shift
     local fd=$1 rid=$2 didx=$3 fidx=$4 reply
-    reply=$(hidpp_call "$fd" "$rid" "$didx" "$fidx" 0) || return 1
-    printf '%d %d' "$(( 0x$(byte "$reply" 4) ))" "$(( 0x$(byte "$reply" 5) ))"
+    hidpp_request reply "$fd" "$rid" "$didx" "$fidx" 0 || return 1
+    printf -v "$dest" '%d %d' "$(( 0x$(byte "$reply" 4) ))" "$(( 0x$(byte "$reply" 5) ))"
 }
 
 # ---------------------------------------------------------------------------
@@ -365,7 +383,10 @@ config_file() {
 
 config_load() {
     local file=$1 line key value
-    if [ -e "$file" ] && [ ! -r "$file" ]; then echo "Cannot read config: $file" >&2; return 1; fi
+    if [ -d "$file" ] || { [ -e "$file" ] && [ ! -r "$file" ]; }; then
+        echo "Cannot read config: $file" >&2
+        return 1
+    fi
     [ -r "$file" ] || return 0
     while IFS= read -r line || [ -n "$line" ]; do
         line=${line%%#*}
@@ -493,13 +514,13 @@ main() {
                 && transport="direct (BT/USB)"
             if [ "$mode" = "status" ]; then
                 local battery_pair=""
-                if battery_pair=$(battery_status "${DEV_FDS[$i]}" \
-                        "${DEV_RIDS[$i]}" "${DEV_DIDX[$i]}"); then
+                if battery_status battery_pair "${DEV_FDS[$i]}" \
+                        "${DEV_RIDS[$i]}" "${DEV_DIDX[$i]}"; then
                     battery=${battery_pair% *}
                     charging=${battery_pair#* }
                 fi
-                fw=$(firmware_version "${DEV_FDS[$i]}" "${DEV_RIDS[$i]}" \
-                     "${DEV_DIDX[$i]}" || true)
+                firmware_version fw "${DEV_FDS[$i]}" "${DEV_RIDS[$i]}" \
+                     "${DEV_DIDX[$i]}" || true
             fi
             if [ "$json" -eq 1 ]; then
                 [ "$first" -eq 0 ] && printf ','
@@ -508,8 +529,8 @@ main() {
                     "$(json_escape "${DEV_NAMES[$i]}")" "$transport" "${DEV_DIDX[$i]}"
                 printf '"report_id":%d,"feature_index":%d' \
                     "$(( DEV_RIDS[i] ))" "${DEV_FIDX[$i]}"
-                if hosts=$(host_info "${DEV_FDS[$i]}" "${DEV_RIDS[$i]}" \
-                           "${DEV_DIDX[$i]}" "${DEV_FIDX[$i]}") || true; then
+                if host_info hosts "${DEV_FDS[$i]}" "${DEV_RIDS[$i]}" \
+                           "${DEV_DIDX[$i]}" "${DEV_FIDX[$i]}"; then
                     [ -n "${hosts:-}" ] && printf ',"hosts":%d,"channel":%d' \
                         "${hosts% *}" "$(( ${hosts#* } + 1 ))"
                 fi
@@ -524,8 +545,8 @@ main() {
             echo "device     : ${DEV_NAMES[$i]}"
             echo "transport  : $transport  index=0x$(printf '%02x' "${DEV_DIDX[$i]}")  report=0x$(printf '%02x' "$(( DEV_RIDS[i] ))")"
             echo "ChangeHost : feature index 0x$(printf '%02x' "${DEV_FIDX[$i]}")"
-            if hosts=$(host_info "${DEV_FDS[$i]}" "${DEV_RIDS[$i]}" \
-                       "${DEV_DIDX[$i]}" "${DEV_FIDX[$i]}") && [ -n "$hosts" ]; then
+            if host_info hosts "${DEV_FDS[$i]}" "${DEV_RIDS[$i]}" \
+                       "${DEV_DIDX[$i]}" "${DEV_FIDX[$i]}" && [ -n "$hosts" ]; then
                 echo "channels   : ${hosts% *}, currently on $(( ${hosts#* } + 1 ))"
             fi
             if [ -n "$battery" ]; then
@@ -542,8 +563,8 @@ main() {
     local current target
     if [ "$mode" = "toggle" ]; then
         local hosts
-        hosts=$(host_info "${DEV_FDS[0]}" "${DEV_RIDS[0]}" \
-                "${DEV_DIDX[0]}" "${DEV_FIDX[0]}") || {
+        host_info hosts "${DEV_FDS[0]}" "${DEV_RIDS[0]}" \
+                "${DEV_DIDX[0]}" "${DEV_FIDX[0]}" || {
             echo "Could not read the current channel." >&2; exit 1; }
         current=$(( ${hosts#* } + 1 ))
         if [ "$current" -eq "$CONFIG_CHANNEL_A" ]; then

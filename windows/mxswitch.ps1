@@ -113,8 +113,8 @@ function Get-MxConfig {
     param([string]$Path = $ConfigFile)
 
     $cfg = [ordered]@{ channel_a = 1; channel_b = 2; device = 'primary'; name = '' }
-    if ($Path -and (Test-Path $Path)) {
-        foreach ($line in Get-Content $Path) {
+    if ($Path -and (Test-Path -LiteralPath $Path)) {
+        foreach ($line in Get-Content -LiteralPath $Path) {
             $clean = ($line -split '#', 2)[0].Trim()
             if (-not $clean) { continue }
             $parts = $clean -split '=', 2
@@ -477,8 +477,10 @@ function Close-MxDevices {
 function Get-MxMetadata {
     param($Dev, $Iface, [int]$ReportId, [int]$DevIdx)
     $product = Resolve-MxProduct $Iface.Product $Iface.Pid
+    $filterName = $product
     $identity = ($Iface.Path.ToLowerInvariant() -replace '&col[0-9a-f]{2}', '') + ":$DevIdx"
     if ($DevIdx -ne 255) {
+        $filterName = ''
         $product = "receiver (slot $DevIdx)"
         $idx = Resolve-MxFeature $Dev $ReportId $DevIdx 0x0005
         if ($idx) {
@@ -492,7 +494,10 @@ function Get-MxMetadata {
                     $n = [Math]::Min($fragment.Length - 4, $length - $bytes.Count)
                     for ($i = 0; $i -lt $n; $i++) { $bytes.Add($fragment[4+$i]) }
                 }
-                if ($bytes.Count -eq $length) { $product = [Text.Encoding]::UTF8.GetString($bytes.ToArray()) }
+                if ($bytes.Count -eq $length) {
+                    $product = [Text.Encoding]::UTF8.GetString($bytes.ToArray())
+                    $filterName = $product
+                }
             }
         }
     }
@@ -503,7 +508,7 @@ function Get-MxMetadata {
             $identity = 'unit:' + (Format-MxHex ([byte[]]$r[5..8]))
         }
     }
-    [pscustomobject]@{ Product = $product; Identity = $identity }
+    [pscustomobject]@{ Product = $product; FilterName = $filterName; Identity = $identity }
 }
 
 # Every slot is discovered before filtering and ranking the peripherals.
@@ -538,7 +543,7 @@ function Find-MxDevices {
                 }
                 if (-not $matched) { continue }
                 $metadata = Get-MxMetadata $dev $iface $rid $didx
-                if (-not $seen.ContainsKey($metadata.Identity) -and (Test-MxName $metadata.Product $Names)) {
+                if (-not $seen.ContainsKey($metadata.Identity) -and (Test-MxName $metadata.FilterName $Names)) {
                     $seen[$metadata.Identity] = $true
                     # Each peripheral needs its own product name, even on a shared handle.
                     $deviceIface = [pscustomobject]@{ Path = $iface.Path; Product = $metadata.Product

@@ -4,7 +4,6 @@ All mismatches fail. --strict also rejects unexpected stderr on success.
 import argparse
 import json
 import os
-import re
 from pathlib import Path
 import subprocess
 import sys
@@ -60,36 +59,7 @@ def command(port, tmp):
             '-File', HERE / 'cli_powershell.ps1']
 
 
-# Temporary baseline for the unfixed CLI. Match the observed effects as well
-# as the exit status. Unexpected passes require removal of the exception.
-KNOWN = {
-    'unnamed-slot': {'python', 'bash', 'c', 'pwsh', 'powershell'},
-    'unnamed-config': {'python', 'bash', 'c', 'pwsh', 'powershell'},
-    'literal-config': {'pwsh', 'powershell'},
-    'directory-config': {'bash'},
-}
-
-
-def matches_baseline(port, case_id, result, writes, opened):
-    if case_id == 'directory-config':
-        diagnostic = (r'[^\n]+/mxswitch\.sh: line \d+: read: read error: 0: Is a directory\n'
-                      r'[^\n]+/mxswitch\.sh: line \d+: line: unbound variable\n')
-        return (result.returncode == 1 and not opened and not writes and not result.stdout
-                and re.fullmatch(diagnostic, result.stderr) is not None)
-
-    # Unnamed slots match their display label. PowerShell also ignores the
-    # literal settings[1] config, selecting the mouse instead of the keyboard.
-    slots = {'unnamed-slot': [1], 'unnamed-config': [2, 1], 'literal-config': [2]}[case_id]
-    names = {1: 'Receiver (slot 1)' if port in ('python', 'bash') else 'receiver (slot 1)',
-             2: 'MX Master'}
-    lines = [] if port == 'bash' else ['Switching to channel 3 ...']
-    lines.extend(f'  {names[slot]}: command sent' for slot in slots)
-    return (opened and result.returncode == 0 and not result.stderr
-            and writes == [f'{slot}:2' for slot in slots]
-            and result.stdout.splitlines() == lines)
-
-
-def run(port, cmd, case, tmp, strict, expect_known):
+def run(port, cmd, case, tmp, strict):
     tmp.mkdir()
     cfg = tmp / case.get('filename', 'config')
     log, opened = tmp / 'writes', tmp / 'opened'
@@ -122,30 +92,23 @@ def run(port, cmd, case, tmp, strict, expect_known):
         report = json.loads(out) if 'json' in case else None
     except ValueError:
         report = None
-    known = expect_known and port in KNOWN.get(case['id'], set())
     if (result.returncode != case['exit'] or writes != expected
             or (case['exit'] == 2 and (opened.exists() or not result.stderr))
             or case.get('error', '').lower() not in result.stderr.lower()
             or ('stdout' in case and out != case['stdout'])
             or (strict and result.returncode == 0 and result.stderr)
             or report != case.get('json')):
-        if known and matches_baseline(port, case['id'], result, writes, opened.exists()):
-            return 'XFAIL'
         print(f"{case['id']}: exit={result.returncode}, writes={writes}, "
               f"stdout={out!r}, stderr={result.stderr!r}")
         return 'FAIL'
-    return 'XPASS' if known else 'PASS'
+    return 'PASS'
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('ports', nargs='+', choices=['python', 'bash', 'c', 'pwsh', 'powershell'])
     parser.add_argument('--strict', action='store_true')
-    parser.add_argument('--expect-known', action='store_true',
-                        help='verify the exact known failures on the unfixed baseline')
     args = parser.parse_args()
-    if args.expect_known and not KNOWN.keys() <= {c['id'] for c in DATA['cases']}:
-        parser.error('Missing regression scenario')
     if not DATA['cases']:
         parser.error('No CLI scenarios found')
     failed = False
@@ -155,13 +118,12 @@ def main():
             cmd = command(port, tmp)
             passed = 0
             for case in DATA['cases']:
-                status = run(port, cmd, case, tmp / case['id'], args.strict, args.expect_known)
+                status = run(port, cmd, case, tmp / case['id'], args.strict)
                 if status == 'PASS':
                     passed += 1
                 else:
                     print(port, status, case['id'])
-                    if status != 'XFAIL':
-                        failed = True
+                    failed = True
             print(f"{port}: {passed}/{len(DATA['cases'])} passed")
     return int(failed)
 

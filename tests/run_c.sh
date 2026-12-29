@@ -9,4 +9,4 @@ cc -include "$tmp/frames.h" -O2 -Wall -Wextra -Wno-unused-function \
     -o "$tmp/test_c" "$here/test_c.c" \
     -framework IOKit -framework CoreFoundation -framework CoreGraphics
 "$tmp/test_c"
-python3 "$here/test_cli.py" --strict --expect-known c
+python3 "$here/test_cli.py" --strict c

@@ -104,6 +104,41 @@ fi
 check 'JSON controls' 'MX\u0009Keys\u000a' "$(json_escape $'MX\tKeys\n')"
 check 'JSON quote and backslash' "\\\"\\\\" "$(json_escape "\"\\")"
 
+# Keep the real frame writer, read loop and classifier. Only timeout/dd is
+# simulated. The first request times out, then both a stale error and a stale
+# success precede the new reply for the same slot, feature and function.
+: > "$tmp"
+exec {test_fd}<>"$tmp"
+timeout() {
+    [ "$1" = 0.01 ] && return 0
+    local n
+    read -r n < "$tmp-step"
+    echo "$((n+1))" > "$tmp-step"
+    case "$n" in
+        0) return 124 ;;
+        1) printf '\x10\x01\x8f\x00\x0a\x01\x00' ;;
+        2) printf '\x10\x01\x00\x0a\x05\x00\x00' ;;
+        3) printf '\x10\x01\x00\x0b\x0c\x00\x00' ;;
+        4) printf '\x10\x01\x8f\x00\x0c\x01\x00' ;;
+        5) printf '\x10\x01\x0c\x0d\x03\x01\x00' ;;
+    esac
+}
+echo 0 > "$tmp-step"
+hidpp_request response "$test_fd" 16 1 0 0 0 5 0
+check 'timeout returns failure' 1 "$?"
+hidpp_request response "$test_fd" 16 1 0 0 24 20 0
+check 'late replies ignored' 1001000b0c0000 "${response:-}"
+hidpp_request response "$test_fd" 16 1 0 0 0 3 0
+check 'current error ends request' 1 "$?"
+host_info host_result "$test_fd" 16 1 12
+check 'rotation continues after error' '3 1' "${host_result:-}"
+check 'wire IDs change on each request' '1001000a0005001001000b1814001001000c00030010010c0d000000' \
+    "$(od -An -v -tx1 "$tmp" | tr -d ' \n')"
+check 'preview ID stays stable' '10ff0a1a010000' "$(hidpp_build_frame 16 255 10 1 1)"
+exec {test_fd}>&-
+unset -f timeout
+rm -f "$tmp-step"
+
 # Run discovery itself against a receiver transport, using regular files for FDs.
 # Request responses depend on feature/function/slot, not a preselected device list.
 receiver="$tmp-receiver"
@@ -156,21 +191,27 @@ hidpp_call() {
     elif [ "$5" -eq 1 ]; then printf '11ff061a58500100000000000000000000000000'
     else printf '11ff060a02080000000000000000000000000000'; fi
 }
-check 'unified battery queries function 1' '88 1' "$(battery_status 0 17 255)"
+result=""
+battery_status result 0 17 255
+check 'unified battery queries function 1' '88 1' "$result"
 hidpp_call() {
     if [ "$4" -eq 0 ]; then
         if [ "$6" -eq 16 ] && [ "$7" -eq 4 ]; then return 1; fi
         printf '11ff000a07000000000000000000000000000000'
     else printf '11ff070a58500000000000000000000000000000'; fi
 }
-check 'legacy battery status ignores next level' '88 0' "$(battery_status 0 17 255)"
+result=""
+battery_status result 0 17 255
+check 'legacy battery status ignores next level' '88 0' "$result"
 hidpp_call() {
     if [ "$4" -eq 0 ]; then printf '11ff000a03000000000000000000000000000000'
     elif [ "$5" -eq 0 ]; then printf '11ff030a02000000000000000000000000000000'
     elif [ "$6" -eq 0 ]; then printf '11ff031a01524d501234abcd0000000000000000'
     else printf '11ff031a00524d501234abcd0000000000000000'; fi
 }
-check 'firmware queries main entity after bootloader' '12.34.BABCD' "$(firmware_version 0 17 255)"
+result=""
+firmware_version result 0 17 255
+check 'firmware queries main entity after bootloader' '12.34.BABCD' "$result"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

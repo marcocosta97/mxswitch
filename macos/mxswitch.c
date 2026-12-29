@@ -287,9 +287,11 @@ static uint64_t physical_id(IOHIDDeviceRef dev) {
     return fallback;
 }
 
-static void device_metadata(IOHIDDeviceRef dev, device_info_t *di, uint64_t physical) {
+/* Return whether the display name can be used for filtering. */
+static int device_metadata(IOHIDDeviceRef dev, device_info_t *di, uint64_t physical) {
     uint8_t reply[64];
     size_t len = 0;
+    int named = di->dev_idx == 0xFF;
     snprintf(di->identity, sizeof(di->identity), "%llu:%u",
              (unsigned long long)physical, di->dev_idx);
     if (di->dev_idx != 0xFF) {
@@ -311,6 +313,7 @@ static void device_metadata(IOHIDDeviceRef dev, device_info_t *di, uint64_t phys
             if (used == total) {
                 name[used] = '\0';
                 snprintf(di->name, sizeof(di->name), "%s", name);
+                named = 1;
             }
         }
     }
@@ -320,6 +323,7 @@ static void device_metadata(IOHIDDeviceRef dev, device_info_t *di, uint64_t phys
         (reply[5] || reply[6] || reply[7] || reply[8]))
         snprintf(di->identity, sizeof(di->identity), "unit:%02x%02x%02x%02x",
                  reply[5], reply[6], reply[7], reply[8]);
+    return named;
 }
 
 static void devices_sort(device_set_t *set) {
@@ -392,13 +396,13 @@ static int find_devices(device_set_t *set, int want_all, int verbose,
                 if (di.feature_idx) { di.report_id = rids[b]; break; }
             }
             if (!di.feature_idx) continue;
-            device_metadata(d, &di, physical);
+            int named = device_metadata(d, &di, physical);
             di.rank = device_rank(di.dev_idx == 255 ? c->usage_page : 0,
                                   di.dev_idx == 255 ? c->usage : 0, di.name);
             int duplicate = 0;
             for (int k = 0; k < set->count; k++)
                 if (!strcmp(set->info[k].identity, di.identity)) duplicate = 1;
-            if (!duplicate && name_matches(di.name, names, name_count)) {
+            if (!duplicate && name_matches(named ? di.name : NULL, names, name_count)) {
                 if (set->count == MAX_DEVICES) {
                     fprintf(stderr, "Too many devices; maximum is %d.\n", MAX_DEVICES);
                     if (!retained) device_close(d, rxbuf);
