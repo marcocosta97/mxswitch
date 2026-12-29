@@ -1,0 +1,35 @@
+{
+  "slots": [
+    {"name": "MX Keys", "channel": 2},
+    {"name": "MX Master", "channel": 1}
+  ],
+  "cases": [
+    {"id":"primary", "args":["3"], "exit":0, "writes":["2:2"]},
+    {"id":"toggle-all", "args":["--toggle","--all"], "config":"channel_b=3", "exit":0, "writes":["2:2","1:2"]},
+    {"id":"reverse", "args":["--toggle","--name","kEyS"], "exit":0, "writes":["1:0"]},
+    {"id":"outside-pair", "args":["--toggle"], "config":"channel_a=3", "exit":1, "error":"pair"},
+    {"id":"unreadable-host", "args":["--toggle","--all"], "noHost":true, "exit":1, "error":"current channel"},
+    {"id":"union", "args":["--name","MASTER","3"], "config":" DEVICE = ALL # both\r\nname = other, Keys ", "exit":0, "writes":["2:2","1:2"]},
+    {"id":"no-match", "args":["--name","absent","3"], "exit":1, "error":"ChangeHost"},
+    {"id":"preview", "args":["--toggle","--dry-run"], "exit":0, "stdout":"MX Master: switch to channel 2 -> 11020a1a01000000000000000000000000000000"},
+    {"id":"partial", "args":["--all","3"], "fail":"2", "exit":3, "writes":["2:2","1:2"], "error":"1 of 2"},
+    {"id":"total", "args":["--all","3"], "fail":"12", "exit":1, "writes":["2:2","1:2"], "error":"MX Keys"},
+    {"id":"info", "args":["--info","--json","--all"], "exit":0, "json":[
+      {"product":"MX Master","transport":"receiver","device_index":2,"report_id":17,"feature_index":10,"hosts":3,"channel":1},
+      {"product":"MX Keys","transport":"receiver","device_index":1,"report_id":17,"feature_index":10,"hosts":3,"channel":2}
+    ]},
+    {"id":"status", "args":["--status","--json"], "exit":0, "json":[
+      {"product":"MX Master","transport":"receiver","device_index":2,"report_id":17,"feature_index":10,"hosts":3,"channel":1,"battery_percent":88,"charging":true,"firmware":"12.34.BABCD"}
+    ]},
+    {"id":"conflict", "args":["--toggle","3"], "exit":2},
+    {"id":"invalid-channel", "args":["4"], "exit":2},
+    {"id":"invalid-config", "args":["3"], "config":"channel_a=01", "exit":2, "error":"config"},
+    {"id":"equal-pair", "args":["--toggle"], "config":"channel_b=1", "exit":2, "error":"config"},
+    {"id":"missing-config", "args":["3"], "config":null, "exit":2, "error":"config"},
+    {"id":"directory-config", "args":["3"], "directory":true, "exit":2, "error":"config"},
+    {"id":"literal-config", "args":["3"], "filename":"settings[1]", "config":"name=Keys", "exit":0, "writes":["1:2"]},
+    {"id":"unnamed-unfiltered", "args":["--all","3"], "unnamed":true, "exit":0, "writes":["2:2","1:2"]},
+    {"id":"unnamed-config", "args":["--all","3"], "config":"name=slot,master", "unnamed":true, "exit":0, "writes":["2:2"]},
+    {"id":"unnamed-slot", "args":["--name","receiver","3"], "unnamed":true, "exit":1, "error":"ChangeHost"}
+  ]
+}

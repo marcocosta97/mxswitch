@@ -7,10 +7,14 @@
 # pure frame/reply/config helpers against the same cases as the other ports.
 
 set -uo pipefail
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+    echo "Run these tests with Bash 4.4 or newer (brew install bash on macOS)." >&2
+    exit 1
+fi
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../linux/mxswitch.sh
-source "$here/../linux/mxswitch.sh"
+source "$here/../linux/mxswitch.sh" || exit 1
 
 pass=0 fail=0
 check() { # check <description> <expected> <actual>
@@ -37,8 +41,12 @@ if hidpp_build_frame 16 255 0 0 1 2 3 4 5 6 7 >/dev/null 2>&1; then
 else pass=$((pass+1)); fi
 
 # --- config -----------------------------------------------------------------
-tmp=$(mktemp)
-trap 'rm -f "$tmp"' EXIT
+# Production enumerates whitespace-free /dev/hidraw names. Keep the fake
+# names relative even when TMPDIR contains spaces.
+work=$(mktemp -d) || exit 1
+trap 'rm -rf "$work"' EXIT
+cd "$work" || exit 1
+tmp=fixture
 cat >"$tmp" <<'EOF'
 # a comment
 channel_a = 3
@@ -102,14 +110,13 @@ receiver="$tmp-receiver"
 receiver_copy="$tmp-receiver-copy"
 mouse="$tmp-mouse"
 touch "$receiver" "$receiver_copy" "$mouse"
-trap 'rm -f "$tmp" "$receiver" "$receiver_copy" "$mouse"' EXIT
 logitech_hidraws() { printf '%s\n' "$receiver" "$receiver_copy" "$mouse"; }
 hidraw_name() { echo 'USB Receiver'; }
 hidraw_identity() {
     if [ "$1" = "$mouse" ]; then echo mouse; else echo receiver; fi
 }
 hidpp_call() {
-    local fd=$1 rid=$2 didx=$3 fidx=$4 func=$5; shift 5
+    local didx=$3 fidx=$4 func=$5; shift 5
     local idx=0 name
     if [ "$didx" -eq 255 ]; then return 1; fi
     [ "$didx" -eq 1 ] || [ "$didx" -eq 2 ] || return 1

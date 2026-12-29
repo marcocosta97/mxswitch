@@ -18,6 +18,21 @@ typedef struct {
 static CFMutableSetRef fake_devices;
 static fake_hid_t *fake_pending;
 
+static void fake_init(fake_hid_t *d, const char *product) {
+    memset(d, 0, sizeof(*d));
+    d->properties = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    const char *keys[] = { kIOHIDVendorIDKey, kIOHIDPrimaryUsagePageKey, kIOHIDPrimaryUsageKey, kIOHIDMaxInputReportSizeKey };
+    int values[] = { 0x046d, 0xff00, 1, 20 };
+    for (int i = 0; i < 4; i++) {
+        CFStringRef key = CFStringCreateWithCString(NULL, keys[i], kCFStringEncodingUTF8);
+        CFNumberRef value = CFNumberCreate(NULL, kCFNumberIntType, &values[i]);
+        CFDictionarySetValue(d->properties, key, value); CFRelease(key); CFRelease(value);
+    }
+    CFStringRef name = CFStringCreateWithCString(NULL, product, kCFStringEncodingUTF8);
+    CFDictionarySetValue(d->properties, CFSTR(kIOHIDProductKey), name); CFRelease(name);
+    CFSetAddValue(fake_devices, d);
+}
+
 static IOHIDManagerRef fake_manager_create(CFAllocatorRef allocator, IOOptionBits options) {
     (void)allocator; (void)options;
     return (IOHIDManagerRef)CFRetain(fake_devices);

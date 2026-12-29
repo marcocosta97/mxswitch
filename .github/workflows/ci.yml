@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,6 +13,7 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -19,43 +21,51 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
 
       - name: Python tests
-        if: runner.os != 'Windows'
-        run: python3 -m unittest discover -s tests -p 'test_python.py'
+        run: python -m unittest discover -s tests -p test_python.py
 
-      - name: Python tests (Windows)
-        if: runner.os == 'Windows'
-        run: python -m unittest discover -s tests -p 'test_python.py'
+      # Both the unit suite and test_cli.py invoke bash via PATH.
+      - name: Select modern Bash (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          brew list --versions bash >/dev/null || brew install bash
+          bash_dir="$(brew --prefix bash)/bin"
+          "$bash_dir/bash" -c '(( BASH_VERSINFO[0] >= 5 ))'
+          echo "$bash_dir" >> "$GITHUB_PATH"
 
       - name: Bash tests
         if: runner.os != 'Windows'
         run: bash tests/test_bash.sh
 
+      - name: Shared CLI contracts
+        if: runner.os != 'Windows'
+        run: python tests/test_cli.py --strict --expect-known python bash
+
       - name: Build (macOS)
         if: runner.os == 'macOS'
         run: make
 
-      - name: C tests
+      - name: C tests and strict CLI contracts (macOS)
         if: runner.os == 'macOS'
-        run: |
-          python3 tests/fixture_cases.py c > "$RUNNER_TEMP/frames.h"
-          cc -include "$RUNNER_TEMP/frames.h" -O2 -Wall -Wextra -Wno-unused-function -o test_c tests/test_c.c \
-             -framework IOKit -framework CoreFoundation -framework CoreGraphics
-          ./test_c
+        run: bash tests/run_c.sh
 
-      - name: PowerShell tests
+      - name: Shared CLI contracts (Windows)
+        if: runner.os == 'Windows'
+        run: python tests/test_cli.py --strict --expect-known python pwsh powershell
+
+      - name: PowerShell 7 tests
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Set-PSRepository PSGallery -InstallationPolicy Trusted
-          Install-Module Pester -RequiredVersion 5.7.1 -Force -Scope CurrentUser -SkipPublisherCheck
-          Invoke-Pester -Path tests/test_powershell.ps1 -CI
+          Save-Module Pester -Repository PSGallery -RequiredVersion 5.7.1 -Path $env:RUNNER_TEMP -Force
+          ./tests/run_pester.ps1 -ModuleRoot $env:RUNNER_TEMP
 
-      - name: PowerShell 5.1 tests
+      - name: Windows PowerShell 5.1 tests
         if: runner.os == 'Windows'
         shell: powershell
-        run: |
-          Set-PSRepository PSGallery -InstallationPolicy Trusted
-          Install-Module Pester -RequiredVersion 5.7.1 -Force -Scope CurrentUser -SkipPublisherCheck
-          Invoke-Pester -Path tests/test_powershell.ps1 -CI
+        run: ./tests/run_pester.ps1 -ModuleRoot $env:RUNNER_TEMP

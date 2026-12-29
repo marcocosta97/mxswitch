@@ -108,21 +108,6 @@ static void check_name(void) {
     }
 }
 
-static void fake_init(fake_hid_t *d, const char *product) {
-    memset(d, 0, sizeof(*d));
-    d->properties = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    const char *keys[] = { kIOHIDVendorIDKey, kIOHIDPrimaryUsagePageKey, kIOHIDPrimaryUsageKey, kIOHIDMaxInputReportSizeKey };
-    int values[] = { 0x046d, 0xff00, 1, 20 };
-    for (int i = 0; i < 4; i++) {
-        CFStringRef key = CFStringCreateWithCString(NULL, keys[i], kCFStringEncodingUTF8);
-        CFNumberRef value = CFNumberCreate(NULL, kCFNumberIntType, &values[i]);
-        CFDictionarySetValue(d->properties, key, value); CFRelease(key); CFRelease(value);
-    }
-    CFStringRef name = CFStringCreateWithCString(NULL, product, kCFStringEncodingUTF8);
-    CFDictionarySetValue(d->properties, CFSTR(kIOHIDProductKey), name); CFRelease(name);
-    CFSetAddValue(fake_devices, d);
-}
-
 static void check_discovery(void) {
     fake_hid_t receiver, collection, mouse;
     fake_devices = CFSetCreateMutable(NULL, 0, NULL);
