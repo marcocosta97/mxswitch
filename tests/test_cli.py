@@ -112,6 +112,9 @@ def run(port, cmd, case, tmp, strict, expect_known):
         args = ['--config', str(cfg)] + args
     result = subprocess.run(cmd + args, cwd=tmp, env=env, capture_output=True,
                             text=True, timeout=20)
+    if port == 'bash':
+        # Bash versions place the descriptor on opposite sides of "read error".
+        result.stderr = result.stderr.replace(': read: 0: read error:', ': read: read error: 0:')
     writes = log.read_text().splitlines() if log.exists() else []
     expected = case.get('writes', [])
     if ps:
