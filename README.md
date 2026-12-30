@@ -106,6 +106,11 @@ See `config.example` for device/name filters. Invalid config values are errors;
 commands, and `--verbose` shows diagnostics. PowerShell uses `-Name`, `-Config`,
 `-Status`, `-DryRun` and `-Verbose`.
 
+On Windows, `-PreferCache` can reuse a receiver device with a single name
+filter. The script verifies the current name and ChangeHost feature before use.
+This mode keeps its own `named-device.json` beside the standard `device.json`
+cache. The `-All` and `-NoCache` options take precedence.
+
 Exit codes: `0` success, `1` no compatible device or operation failed,
 `2` bad usage/configuration, `3` partial failure across multiple devices.
 

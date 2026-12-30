@@ -205,6 +205,131 @@ Describe 'Discovery through a simulated HID transport' {
     }
 }
 
+Describe 'Named discovery through the device cache' {
+    BeforeEach {
+        Mock Get-CachedDevices { @() }
+        $script:receiver = New-TestInterface '\\?\hid#vid_046d&pid_c52b#test-receiver' @{
+            1=@{Name='MX Keys S';Unit=1}
+            2=@{Name='MX Master 3S';Unit=2}
+        }
+        $script:opened = New-Object 'System.Collections.Generic.List[object]'
+        Mock Get-MxInterfaces { $script:receiver }
+        Mock Open-MxDevice {
+            param($Iface)
+            if ($Iface.Path -ne $script:receiver.Path) { throw 'Test receiver unavailable' }
+            $dev = New-TestTransport $script:receiver
+            $script:opened.Add($dev)
+            $dev
+        }
+        $entries = @(foreach ($slot in 1, 2) {
+            [pscustomobject]@{
+                Path=$script:receiver.Path; Product=$script:receiver.Slots[$slot].Name
+                UsagePage=0; Usage=0; Pid=1; InLen=20; OutLen=20
+                DevIdx=$slot; ReportId=17; FeatureIdx=10
+            }
+        })
+        New-Item -ItemType Directory -Path (Split-Path $CacheFile -Parent) -Force | Out-Null
+        $namedCacheFile = Join-Path (Split-Path $CacheFile -Parent) 'named-device.json'
+        ConvertTo-Json -InputObject $entries | Set-Content -LiteralPath $CacheFile
+        ConvertTo-Json -InputObject $entries | Set-Content -LiteralPath $namedCacheFile
+    }
+
+    It 'probes only the requested slot when another cached device is offline' {
+        $script:receiver.Slots.Remove(2)
+        $found = @(Find-MxDevices -Names Keys -PreferCache)
+        Close-MxDevices $found
+
+        $found.Count | Should -Be 1
+        $found[0].Iface.Product | Should -Be 'MX Keys S'
+        Should -Invoke Get-CachedDevices -Times 0 -Exactly
+        Should -Invoke Get-MxInterfaces -Times 0 -Exactly
+        Should -Invoke Open-MxDevice -Times 1 -Exactly
+        @($script:opened[0].Writes | Where-Object { $_[1] -ne 1 }).Count | Should -Be 0
+        $script:opened[0].Closed | Should -Be 1
+    }
+
+    It 'rescans when the cached slot now belongs to another device' {
+        $script:receiver.Slots[1].Name = 'Different Keyboard'
+        $script:receiver.Slots[2].Name = 'MX Keys S'
+        $found = @(Find-MxDevices -Names Keys -PreferCache)
+        Close-MxDevices $found
+
+        Should -Invoke Get-MxInterfaces -Times 1 -Exactly
+        $found.Count | Should -Be 1
+        $found[0].DevIdx | Should -Be 2
+        @($script:opened | Where-Object Closed -ne 1).Count | Should -Be 0
+    }
+
+    It 'refreshes a changed feature index without removing an offline slot' {
+        $script:receiver.Slots.Remove(2)
+        $legacyBefore = Get-Content -LiteralPath $CacheFile -Raw
+        $parsed = Get-Content -LiteralPath $namedCacheFile -Raw | ConvertFrom-Json
+        $entries = @(foreach ($entry in $parsed) { $entry })
+        $entries[0].FeatureIdx = 9
+        ConvertTo-Json -InputObject $entries | Set-Content -LiteralPath $namedCacheFile
+        $found = @(Find-MxDevices -Names Keys -PreferCache)
+        Close-MxDevices $found
+
+        Should -Invoke Get-CachedDevices -Times 0 -Exactly
+        Should -Invoke Get-MxInterfaces -Times 1 -Exactly
+        $found[0].FeatureIdx | Should -Be 10
+        $saved = Get-Content -LiteralPath $namedCacheFile -Raw | ConvertFrom-Json
+        $saved.Count | Should -Be 2
+        ($saved | Where-Object DevIdx -eq 1).FeatureIdx | Should -Be 10
+        ($saved | Where-Object DevIdx -eq 2).Product | Should -Be 'MX Master 3S'
+        (Get-Content -LiteralPath $CacheFile -Raw) | Should -BeExactly $legacyBefore
+    }
+
+    It 'keeps the original scan and cache with All' {
+        $script:receiver.Slots[3] = @{Name='MX Anywhere';Unit=3}
+        $namedBefore = Get-Content -LiteralPath $namedCacheFile -Raw
+        $found = @(Find-MxDevices -All -Names MX -PreferCache)
+        Close-MxDevices $found
+
+        Should -Invoke Get-CachedDevices -Times 1 -Exactly
+        Should -Invoke Get-MxInterfaces -Times 1 -Exactly
+        $found.Count | Should -Be 3
+        $found.DevIdx | Should -Contain 3
+        $legacySaved = Get-Content -LiteralPath $CacheFile -Raw | ConvertFrom-Json
+        $legacySaved.DevIdx | Should -Contain 3
+        (Get-Content -LiteralPath $namedCacheFile -Raw) | Should -BeExactly $namedBefore
+    }
+
+    It 'keeps the original scan and overwrite without PreferCache' {
+        $namedBefore = Get-Content -LiteralPath $namedCacheFile -Raw
+        Mock Read-MxNamedCache { throw 'Unexpected named cache read' }
+        $found = @(Find-MxDevices -Names Keys)
+        Close-MxDevices $found
+
+        Should -Invoke Get-CachedDevices -Times 1 -Exactly
+        Should -Invoke Read-MxNamedCache -Times 0 -Exactly
+        Should -Invoke Get-MxInterfaces -Times 1 -Exactly
+        Should -Invoke Open-MxDevice -Times 1 -Exactly
+        $found.Count | Should -Be 1
+        $found[0].DevIdx | Should -Be 1
+        $legacySaved = Get-Content -LiteralPath $CacheFile -Raw | ConvertFrom-Json
+        $legacySaved.Count | Should -Be 1
+        $legacySaved.DevIdx | Should -Be 1
+        (Get-Content -LiteralPath $namedCacheFile -Raw) | Should -BeExactly $namedBefore
+    }
+
+    It 'scans and preserves both cache files when NoCache is set' {
+        $NoCache = $true
+        $legacyBefore = Get-Content -LiteralPath $CacheFile -Raw
+        $namedBefore = Get-Content -LiteralPath $namedCacheFile -Raw
+        Mock Read-MxNamedCache { throw 'Unexpected named cache read' }
+        $found = @(Find-MxDevices -Names Keys -PreferCache)
+        Close-MxDevices $found
+
+        Should -Invoke Get-MxInterfaces -Times 1 -Exactly
+        Should -Invoke Open-MxDevice -Times 1 -Exactly
+        Should -Invoke Read-MxNamedCache -Times 0 -Exactly
+        $found.Count | Should -Be 1
+        (Get-Content -LiteralPath $CacheFile -Raw) | Should -BeExactly $legacyBefore
+        (Get-Content -LiteralPath $namedCacheFile -Raw) | Should -BeExactly $namedBefore
+    }
+}
+
 Describe 'Status and switch protocol' {
     BeforeEach {
         $iface=New-TestInterface mouse @{255=@{Name='Mouse';Unit=1}}

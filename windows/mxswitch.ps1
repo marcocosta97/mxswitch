@@ -45,6 +45,9 @@ param(
     [ValidateNotNullOrEmpty()]
     [string[]]$Name,
 
+    # Try a separate receiver cache when there is a single name filter.
+    [switch]$PreferCache,
+
     # Skip the cached device paths and force a full rescan.
     [switch]$NoCache
 )
@@ -506,20 +509,134 @@ function Get-MxMetadata {
     [pscustomobject]@{ Product = $product; Identity = $identity }
 }
 
-# Every slot is discovered before filtering and ranking the peripherals.
-function Find-MxDevices {
-    param([switch]$All, [string[]]$Names)
-    $cached = @(Get-CachedDevices)
-    if ($cached.Count -gt 0 -and -not $All -and -not $Names) {
-        $first = $cached[0]
-        $metadata = Get-MxMetadata $first.Dev $first.Iface $first.ReportId $first.DevIdx
-        $first.Iface.Product = $metadata.Product
-        if ((Get-DeviceRank $first.Iface.UsagePage $first.Iface.Usage $metadata.Product) -lt 10) {
-            Close-MxDevices $cached -Keep $first.Dev
-            return @($first)
+function Read-MxNamedCache {
+    param([string]$Path)
+    try {
+        if (Test-Path -LiteralPath $Path -PathType Leaf) {
+            $entries = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($entry in $entries) { $entry }
+        }
+    } catch { Write-Verbose 'could not read named device cache' }
+}
+
+function Get-MxNamedCachedDevice {
+    param([string]$Path, [string]$Name)
+    foreach ($entry in (Read-MxNamedCache $Path)) {
+        if ($entry.DevIdx -notin (1..6) -or -not (Test-MxName $entry.Product $Name)) { continue }
+
+        $dev = $null
+        $keep = $false
+        try {
+            $featureIdx = [int]$entry.FeatureIdx
+            if ($entry.Path -isnot [string] -or
+                -not $entry.Path.StartsWith('\\?\hid#', [StringComparison]::OrdinalIgnoreCase) -or
+                $entry.ReportId -notin @(0x10, 0x11) -or $featureIdx -lt 1 -or $featureIdx -gt 255 -or
+                $entry.InLen -lt 1 -or $entry.OutLen -lt 1) {
+                continue
+            }
+
+            $iface = New-Object 'Hid+Iface' -Property @{
+                Path = $entry.Path; InLen = $entry.InLen; OutLen = $entry.OutLen
+            }
+            $dev = Open-MxDevice $iface
+            $rid = [int]$entry.ReportId
+            $liveFeatureIdx = Resolve-MxFeature $dev $rid $entry.DevIdx 0x1814
+            if (-not $liveFeatureIdx) {
+                $rid = if ($rid -eq 0x11) { 0x10 } else { 0x11 }
+                $liveFeatureIdx = Resolve-MxFeature $dev $rid $entry.DevIdx 0x1814
+            }
+            if ($liveFeatureIdx -ne $featureIdx) { continue }
+
+            $metadata = Get-MxMetadata $dev $entry $rid $entry.DevIdx
+            # A reused receiver slot can still return the same ChangeHost index.
+            if ($metadata.Product -ne $entry.Product -or $metadata.Product -eq "receiver (slot $($entry.DevIdx))") {
+                continue
+            }
+
+            Write-Verbose ("named device cache hit: {0} (index=0x{1:x2})" -f $metadata.Product, $entry.DevIdx)
+            $keep = $true
+            return [pscustomobject]@{
+                Dev = $dev; ReportId = $rid; DevIdx = [int]$entry.DevIdx
+                FeatureIdx = $featureIdx; Iface = $entry
+            }
+        } catch {
+            Write-Verbose 'could not validate named cached device'
+        } finally {
+            if ($dev -and -not $keep) { $dev.Close() }
         }
     }
-    Close-MxDevices $cached
+}
+
+function Save-MxNamedCachedDevices {
+    param([string]$Path, $Contexts)
+    $fresh = @(foreach ($context in $Contexts) {
+        if ($context.DevIdx -notin (1..6)) { continue }
+        [pscustomobject]@{
+            Path = $context.Iface.Path; Product = $context.Iface.Product
+            Pid = $context.Iface.Pid; InLen = $context.Iface.InLen; OutLen = $context.Iface.OutLen
+            DevIdx = $context.DevIdx; ReportId = $context.ReportId; FeatureIdx = $context.FeatureIdx
+        }
+    })
+    if (-not $fresh.Count) { return }
+
+    $mutex = $null
+    $locked = $false
+    $tempFile = $null
+    try {
+        # Serialize the read/merge/replace step across shortcut launches.
+        $mutex = [System.Threading.Mutex]::new($false, 'Local\mxswitch-named-device-cache')
+        try { $locked = $mutex.WaitOne(1000) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
+        if (-not $locked) { Write-Verbose 'named device cache is busy'; return }
+
+        [IO.Directory]::CreateDirectory((Split-Path $Path -Parent)) | Out-Null
+        $seen = @{}
+        $entries = @(foreach ($entry in ($fresh + @(Read-MxNamedCache $Path))) {
+            if (-not $entry.Path -or $entry.DevIdx -notin (1..6)) { continue }
+            $key = '{0}:{1}' -f $entry.Path, $entry.DevIdx
+            if ($seen.ContainsKey($key)) { continue }
+            $seen[$key] = $true
+            $entry
+        })
+
+        $tempFile = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+        ConvertTo-Json -InputObject $entries | Set-Content -LiteralPath $tempFile -Encoding UTF8
+        if ([IO.File]::Exists($Path)) {
+            [IO.File]::Replace($tempFile, $Path, [NullString]::Value)
+        } else {
+            [IO.File]::Move($tempFile, $Path)
+        }
+    } catch {
+        Write-Verbose 'could not write named device cache'
+    } finally {
+        if ($tempFile -and [IO.File]::Exists($tempFile)) {
+            Remove-Item -LiteralPath $tempFile -ErrorAction SilentlyContinue
+        }
+        if ($locked) { $mutex.ReleaseMutex() }
+        if ($mutex) { $mutex.Dispose() }
+    }
+}
+
+function Find-MxDevices {
+    param([switch]$All, [string[]]$Names, [switch]$PreferCache)
+    $useNamedCache = $PreferCache -and -not $All -and -not $NoCache -and $Names.Count -eq 1
+    if ($useNamedCache) {
+        $namedCacheFile = Join-Path (Split-Path $CacheFile -Parent) 'named-device.json'
+        $namedDevice = Get-MxNamedCachedDevice $namedCacheFile $Names[0]
+        if ($namedDevice) { return $namedDevice }
+        Write-Verbose 'named device cache miss. Scanning HID interfaces.'
+    } else {
+        $cached = @(Get-CachedDevices)
+        if ($cached.Count -gt 0 -and -not $All -and -not $Names) {
+            $first = $cached[0]
+            $metadata = Get-MxMetadata $first.Dev $first.Iface $first.ReportId $first.DevIdx
+            $first.Iface.Product = $metadata.Product
+            if ((Get-DeviceRank $first.Iface.UsagePage $first.Iface.Usage $metadata.Product) -lt 10) {
+                Close-MxDevices $cached -Keep $first.Dev
+                return @($first)
+            }
+        }
+        Close-MxDevices $cached
+    }
     $contexts = @(); $opened = @(); $seen = @{}
     try {
         $ifaces = @(Get-MxInterfaces | Sort-Object { Get-DeviceRank $_.UsagePage $_.Usage $_.Product })
@@ -565,7 +682,10 @@ function Find-MxDevices {
             if (-not $retained) { $o.Dev.Close() }
         }
         $opened = @()
-        if ($contexts.Count) { Save-CachedDevices $contexts }
+        if ($contexts.Count) {
+            if ($useNamedCache) { Save-MxNamedCachedDevices $namedCacheFile $contexts }
+            else { Save-CachedDevices $contexts }
+        }
         return $contexts
     } catch { Close-MxDevices $opened; throw }
 }
@@ -702,7 +822,7 @@ if (-not $Toggle -and -not $Info -and -not $Status -and $Channel -notin @(1,2,3)
     Write-MxError 'Channel must be 1, 2 or 3'; exit 2
 }
 
-$found = @(Find-MxDevices -All:$wantAll -Names $nameFilter)
+$found = @(Find-MxDevices -All:$wantAll -Names $nameFilter -PreferCache:$PreferCache)
 if ($found.Count -eq 0) {
     Write-MxError ('No Logitech device supporting ChangeHost found. Click the mouse ' +
                    'to wake it, then retry. Run with -List to see what enumerated, ' +
