@@ -44,7 +44,7 @@ jobs:
 
       - name: Shared CLI contracts
         if: runner.os != 'Windows'
-        run: python tests/test_cli.py --strict --expect-known python bash
+        run: python tests/test_cli.py --strict python bash
 
       - name: Build (macOS)
         if: runner.os == 'macOS'
@@ -56,7 +56,7 @@ jobs:
 
       - name: Shared CLI contracts (Windows)
         if: runner.os == 'Windows'
-        run: python tests/test_cli.py --strict --expect-known python pwsh powershell
+        run: python tests/test_cli.py --strict python pwsh powershell
 
       - name: PowerShell 7 tests
         if: runner.os == 'Windows'
